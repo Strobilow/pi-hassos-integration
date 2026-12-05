@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate } from "node:timers/promises";
@@ -21,6 +21,7 @@ after(() => rm(home, { recursive: true, force: true }));
 
 function load({ id = "test", entries = [], streamSimple } = {}) {
   const hooks = {};
+  const commands = {};
   const warnings = [];
   const ctx = {
     isIdle: () => true,
@@ -32,9 +33,10 @@ function load({ id = "test", entries = [], streamSimple } = {}) {
   };
   extension({
     on: (name, fn) => (hooks[name] = fn),
+    registerCommand: (name, command) => (commands[name] = command.handler),
     appendEntry: (customType, data) => entries.push({ type: "custom", customType, data }),
   });
-  return { hooks, warnings, ctx, start: () => hooks.session_start({}, ctx) };
+  return { commands, hooks, warnings, ctx, start: () => hooks.session_start({}, ctx) };
 }
 
 const ack = (status) => Response.json({ status });
@@ -164,4 +166,21 @@ test("names with the selected model once, restores a title, and discards late re
   done({ content: [{ type: "text", text: "This should be ignored" }] });
   await setImmediate();
   assert.equal(reports.length, count);
+});
+
+test("setup preserves existing pairing on invalid input or cancellation", async () => {
+  const file = join(config, "pi-session.json");
+  const original = await readFile(file, "utf8");
+  const { commands, warnings, ctx } = load();
+  const setup = commands["pi-session-setup"];
+  ctx.reload = () => assert.fail("cancelled or invalid setup must not reload");
+  ctx.ui.input = async () => "https://example.com/not-a-webhook";
+  ctx.ui.select = () => assert.fail("invalid webhook must not reach title selection");
+  await setup("", ctx);
+  assert.match(warnings.at(-1), /full HTTP\(S\) webhook URL/);
+  assert.equal(await readFile(file, "utf8"), original);
+  ctx.ui.input = async () => webhookUrl;
+  ctx.ui.select = async () => undefined;
+  await setup("", ctx);
+  assert.equal(await readFile(file, "utf8"), original);
 });

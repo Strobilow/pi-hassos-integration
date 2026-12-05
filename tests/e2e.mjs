@@ -1,7 +1,7 @@
 // Run against a fresh, disposable Home Assistant container with Pi Session installed.
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
-import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, writeFile, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -67,7 +67,7 @@ const state = async () => (await entity()).state;
 const sessions = async () => (await entity()).attributes.sessions;
 const expectState = (expected, timeout) => until(async () => await state() === expected, expected, timeout);
 let responses;
-function launch() {
+function launch(setupWebhook) {
   child = spawn(process.execPath, [resolve(cli), "--mode", "rpc", "--no-session", "--no-extensions",
     "--no-mcp", "--offline", "--no-skills", "--no-approve", "--agent-dir", home,
     "-e", resolve("extensions/home-assistant.ts"), "-e", join(home, "mock.ts"), "--model", "test/mock"], {
@@ -75,9 +75,15 @@ function launch() {
     stdio: ["pipe", "pipe", "inherit"],
   });
   const mailbox = (responses = new Map());
-  createInterface({ input: child.stdout }).on("line", (line) => {
+  const reporter = child;
+  createInterface({ input: reporter.stdout }).on("line", (line) => {
     const message = JSON.parse(line);
     if (message.type === "response") mailbox.set(message.id, message);
+    if (setupWebhook && message.type === "extension_ui_request") {
+      const value = message.method === "input" ? setupWebhook
+        : message.method === "select" ? message.options.find((item) => item.startsWith("On —")) : undefined;
+      if (value) reporter.stdin.write(`${JSON.stringify({ type: "extension_ui_response", id: message.id, value })}\n`);
+    }
   });
 }
 function send(type, extra = {}) {
@@ -118,17 +124,20 @@ try {
   await expectState("idle");
   await json(path, { status: "offline" });
   await expectState("offline");
-  const agentDir = join(home, ".pi", "agent");
-  await mkdir(agentDir, { recursive: true });
-  await writeFile(join(agentDir, "pi-session.json"), JSON.stringify({ webhookUrl: base + path, generateTitles: true }));
+  const configPath = join(home, ".pi", "agent", "pi-session.json");
+  await assert.rejects(readFile(configPath), { code: "ENOENT" });
   await writeFile(join(home, "mock.ts"), `export default (pi) => pi.registerProvider("test", {
     baseUrl: "http://127.0.0.1:${mock.address().port}/v1", api: "openai-completions", apiKey: "dummy",
     models: [{ id: "mock", name: "Mock", reasoning: false, input: ["text"],
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 8000, maxTokens: 1000 }]
   });`);
 
-  launch();
+  launch(base + path);
+  await acknowledged(send("prompt", { message: "/pi-session-setup" }));
   await expectState("idle");
+  assert.deepEqual(JSON.parse(await readFile(configPath, "utf8")), { webhookUrl: base + path, generateTitles: true });
+  assert.equal(attempts, 0, "pairing is an extension command, not a model prompt");
+  console.log("PASS: new Pi setup creates the JSON and starts reporting without manual edits");
   failOnce = true;
   send("prompt", { message: "Reply briefly" });
   await expectState("busy");

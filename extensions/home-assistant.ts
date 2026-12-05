@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 type Status = "idle" | "busy" | "offline";
@@ -13,16 +13,33 @@ const REQUEST_TIMEOUT_MS = 2_000;
 const CONFIG_PATH = join(homedir(), ".pi", "agent", "pi-session.json");
 const REPORTER_KEY = Symbol.for("pi-session.reporter-id");
 
-async function readConfig() {
-  const { webhookUrl, generateTitles } = JSON.parse(await readFile(CONFIG_PATH, "utf8"));
+function parseWebhook(webhookUrl: unknown): URL {
   if (typeof webhookUrl !== "string") throw new Error("Missing webhookUrl");
-  const url = new URL(webhookUrl);
+  const url = new URL(webhookUrl.trim());
   if (
     !["http:", "https:"].includes(url.protocol) ||
     url.username || url.password || url.search || url.hash ||
     !/^\/api\/webhook\/[a-f0-9]{64}$/.test(url.pathname)
   ) throw new Error("Invalid webhook URL");
-  return { url, generateTitles: generateTitles === true };
+  return url;
+}
+
+async function readConfig() {
+  const { webhookUrl, generateTitles } = JSON.parse(await readFile(CONFIG_PATH, "utf8"));
+  return { url: parseWebhook(webhookUrl), generateTitles: generateTitles === true };
+}
+
+async function saveConfig(url: URL, generateTitles: boolean) {
+  await mkdir(dirname(CONFIG_PATH), { recursive: true, mode: 0o700 });
+  const temporary = `${CONFIG_PATH}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(temporary, JSON.stringify({ webhookUrl: url.href, generateTitles }, null, 2) + "\n", {
+      flag: "wx", mode: 0o600,
+    });
+    await rename(temporary, CONFIG_PATH);
+  } finally {
+    await rm(temporary, { force: true }).catch(() => {});
+  }
 }
 
 export default function (pi: ExtensionAPI) {
@@ -112,13 +129,52 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
+  pi.registerCommand("pi-session-setup", {
+    description: "Pair Pi with Home Assistant and choose whether to generate titles",
+    handler: async (_args, ctx) => {
+      if (!ctx.hasUI) return;
+      if (!ctx.isIdle()) {
+        ctx.ui.notify("Pi Session: finish the current task before running setup.", "warning");
+        return;
+      }
+      const input = await ctx.ui.input(
+        "Paste the private webhook URL from the Pi Session setup screen in Home Assistant:",
+        "http://homeassistant.local:8123/api/webhook/…",
+      );
+      if (input === undefined) return;
+      let url: URL;
+      try {
+        url = parseWebhook(input);
+      } catch {
+        ctx.ui.notify("Pi Session: enter the full HTTP(S) webhook URL and run /pi-session-setup again.", "error");
+        return;
+      }
+      const disabled = "Off — show anonymous session labels";
+      const enabled = "On — send a prompt excerpt to the selected model for a title";
+      const titles = await ctx.ui.select("Generate session titles?", [disabled, enabled]);
+      if (titles !== disabled && titles !== enabled) return;
+      try {
+        await saveConfig(url, titles === enabled);
+      } catch {
+        ctx.ui.notify("Pi Session: could not write the local pairing file. Existing settings were not changed.", "error");
+        return;
+      }
+      if (!ctx.isIdle()) {
+        ctx.ui.notify("Pi Session: pairing saved. Run /reload when Pi is idle.", "info");
+        return;
+      }
+      ctx.ui.notify("Pi Session: pairing saved. Reloading…", "info");
+      await ctx.reload();
+    },
+  });
+
   pi.on("session_start", async (_event, ctx) => {
     try {
       const config = await readConfig();
       endpoint = config.url;
       generateTitles = config.generateTitles;
     } catch {
-      if (ctx.hasUI) ctx.ui.notify(`Pi Session: configure webhookUrl in ${CONFIG_PATH}`, "warning");
+      if (ctx.hasUI) ctx.ui.notify("Pi Session: run /pi-session-setup to pair with Home Assistant.", "info");
       return;
     }
     warn = ctx.hasUI
