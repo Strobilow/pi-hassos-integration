@@ -1,0 +1,13 @@
+{
+  "config": {
+    "step": {
+      "pair": {
+        "title": "Pair Pi with Home Assistant",
+        "description": "Copy this private webhook URL into the Pi extension's `pi-session.json` as `webhookUrl`. If the host shown is not reachable from your Pi computer, replace it with your stable Home Assistant LAN address. Click Submit to activate the webhook.\n\n`{endpoint}`"
+      }
+    },
+    "abort": {
+      "already_configured": "A Pi Session reporter is already configured."
+    }
+  }
+}

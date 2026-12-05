@@ -1,0 +1,183 @@
+// Run against a fresh, disposable Home Assistant container with Pi Session installed.
+import assert from "node:assert/strict";
+import { spawn, execFileSync } from "node:child_process";
+import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { randomUUID } from "node:crypto";
+import { createInterface } from "node:readline";
+
+const [container, cli, base = "http://127.0.0.1:18123"] = process.argv.slice(2);
+assert.ok(container && cli, "Usage: node tests/e2e.mjs CONTAINER PI_CLI_JS [HA_URL]");
+const client = `${base}/`;
+let token;
+let child;
+let reply;
+let failOnce = false;
+let attempts = 0;
+const home = await mkdtemp(join(tmpdir(), "pi-session-e2e-"));
+const mock = createServer(async (req, res) => {
+  for await (const _chunk of req) { /* discard mock prompt */ }
+  ++attempts;
+  if (failOnce) {
+    failOnce = false;
+    res.writeHead(429, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: { message: "Rate limit reached", type: "rate_limit_error" } }));
+    return;
+  }
+  res.writeHead(200, { "content-type": "text/event-stream" });
+  res.flushHeaders();
+  reply = () => {
+    const chunk = { id: "mock", object: "chat.completion.chunk", model: "mock", choices: [{ index: 0, delta: { content: "Done" }, finish_reason: "stop" }] };
+    res.end(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`);
+    reply = undefined;
+  };
+});
+await new Promise((resolve) => mock.listen(0, "127.0.0.1", resolve));
+
+async function json(path, data, form = false) {
+  const headers = token ? { Authorization: `Bearer ${token}` } : {};
+  if (data !== undefined) headers["content-type"] = form ? "application/x-www-form-urlencoded" : "application/json";
+  const response = await fetch(`${base}${path}`, {
+    method: data === undefined ? "GET" : "POST", headers,
+    body: data === undefined ? undefined : form ? new URLSearchParams(data) : JSON.stringify(data),
+    signal: AbortSignal.timeout(3_000),
+  });
+  assert.ok(response.ok, `${path}: ${response.status}`);
+  return response.json();
+}
+
+async function until(check, label, timeout = 8_000) {
+  const deadline = Date.now() + timeout;
+  let error;
+  do {
+    try { if (await check()) return; } catch (e) { error = e; }
+    await sleep(100);
+  } while (Date.now() < deadline);
+  throw new Error(`Timed out: ${label}`, { cause: error });
+}
+const state = async () => (await json("/api/states/sensor.pi_session")).state;
+const expectState = (expected, timeout) => until(async () => await state() === expected, expected, timeout);
+let responses;
+function launch() {
+  child = spawn(process.execPath, [resolve(cli), "--mode", "rpc", "--no-session", "--no-extensions",
+    "--no-mcp", "--offline", "--no-skills", "--no-approve", "--agent-dir", home,
+    "-e", resolve("extensions/home-assistant.ts"), "-e", join(home, "mock.ts"), "--model", "test/mock"], {
+    cwd: home, env: { ...process.env, [process.platform === "win32" ? "USERPROFILE" : "HOME"]: home },
+    stdio: ["pipe", "pipe", "inherit"],
+  });
+  responses = new Map();
+  createInterface({ input: child.stdout }).on("line", (line) => {
+    const message = JSON.parse(line);
+    if (message.type === "response") responses.set(message.id, message);
+  });
+}
+function send(type, extra = {}) {
+  const id = randomUUID();
+  child.stdin.write(`${JSON.stringify({ id, type, ...extra })}\n`);
+  return id;
+}
+async function acknowledged(id) {
+  await until(() => responses.has(id), "Pi RPC acknowledgement");
+  const response = responses.get(id);
+  assert.ok(response.success, response.error);
+  return response.data;
+}
+async function stop(force = false) {
+  const reporter = child;
+  child = undefined;
+  if (reporter.exitCode !== null || reporter.signalCode !== null) return;
+  const exit = new Promise((resolve) => reporter.once("exit", resolve));
+  if (force) reporter.kill("SIGKILL");
+  else reporter.stdin.end();
+  await exit;
+}
+
+try {
+  await until(() => json("/api/onboarding"), "HA onboarding", 60_000);
+  const { auth_code } = await json("/api/onboarding/users", {
+    client_id: client, name: "Test Owner", username: "testowner", password: randomUUID(), language: "en",
+  });
+  ({ access_token: token } = await json("/auth/token", { client_id: client, grant_type: "authorization_code", code: auth_code }, true));
+  const pairing = await json("/api/config/config_entries/flow", { handler: "pi_session" });
+  assert.equal(pairing.step_id, "pair");
+  const path = new URL(pairing.description_placeholders.endpoint).pathname;
+  const entry = await json(`/api/config/config_entries/flow/${pairing.flow_id}`, {});
+  assert.equal(entry.type, "create_entry");
+  assert.equal((await json("/api/config/config_entries/flow", { handler: "pi_session" })).reason, "already_configured");
+  await expectState("unknown");
+  const agentDir = join(home, ".pi", "agent");
+  await mkdir(agentDir, { recursive: true });
+  await writeFile(join(agentDir, "pi-session.json"), JSON.stringify({ webhookUrl: base + path }));
+  await writeFile(join(home, "mock.ts"), `export default (pi) => pi.registerProvider("test", {
+    baseUrl: "http://127.0.0.1:${mock.address().port}/v1", api: "openai-completions", apiKey: "dummy",
+    models: [{ id: "mock", name: "Mock", reasoning: false, input: ["text"],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 8000, maxTokens: 1000 }]
+  });`);
+
+  launch();
+  await expectState("idle");
+  failOnce = true;
+  send("prompt", { message: "Reply briefly" });
+  await expectState("busy");
+  await until(() => reply && attempts >= 2, "provider retry", 25_000);
+  assert.equal(await state(), "busy");
+  reply();
+  await expectState("idle");
+  send("prompt", { message: "Start a run with queued work" });
+  await expectState("busy");
+  await until(() => reply, "mock provider request");
+  const busySince = (await json("/api/states/sensor.pi_session")).last_changed;
+  await acknowledged(send("follow_up", { message: "Follow up when done" }));
+  reply();
+  await until(() => reply, "queued provider request");
+  assert.equal((await json("/api/states/sensor.pi_session")).last_changed, busySince);
+  reply();
+  await expectState("idle");
+  send("prompt", { message: "Wait" });
+  await expectState("busy");
+  await until(() => reply, "mock provider request");
+  send("abort");
+  await expectState("idle");
+  reply = undefined;
+  const change = (await json("/api/states/sensor.pi_session")).last_changed;
+  await acknowledged(send("new_session"));
+  assert.equal((await json("/api/states/sensor.pi_session")).last_changed, change);
+  console.log("PASS: native config flow, Pi startup, retry, queued work, completion, cancellation, and session replacement");
+
+  send("prompt", { message: "Stay busy during HA restart" });
+  await expectState("busy");
+  await until(() => reply, "mock provider request");
+  execFileSync("docker", ["restart", container], { stdio: "ignore" });
+  await expectState("unknown", 25_000);
+  await expectState("busy", 40_000);
+  reply();
+  await expectState("idle");
+  await stop();
+  await expectState("offline");
+  console.log("PASS: HA restart recovers current busy state, and clean Pi exit reports offline");
+
+  launch();
+  await expectState("idle");
+  await stop(true);
+  await sleep(45_000);
+  assert.equal(await state(), "idle");
+  for (const body of ["{", "{}", '{"status":"unknown"}', '{"status":[]}', '{"status":"busy","extra":true}']) {
+    const response = await fetch(base + path, { method: "POST", headers: { "content-type": "application/json" }, body });
+    assert.equal(response.status, 400);
+    assert.equal(await state(), "idle");
+  }
+  await expectState("offline", 50_000);
+  launch();
+  await expectState("idle");
+  await stop();
+  await expectState("offline");
+  console.log("PASS: forced shutdown expires after 90s despite invalid reports; later Pi process reconnects without pairing");
+} finally {
+  if (child) await stop(true);
+  mock.closeAllConnections();
+  mock.close();
+  await rm(home, { recursive: true, force: true, maxRetries: 3 });
+}
