@@ -7,7 +7,7 @@
       }
     },
     "abort": {
-      "already_configured": "A Pi Session reporter is already configured."
+      "already_configured": "Pi Session is already configured. Use the same webhook for additional Pi sessions."
     }
   }
 }

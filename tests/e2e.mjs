@@ -14,6 +14,7 @@ assert.ok(container && cli, "Usage: node tests/e2e.mjs CONTAINER PI_CLI_JS [HA_U
 const client = `${base}/`;
 let token;
 let child;
+let busyChild;
 let reply;
 let failOnce = false;
 let attempts = 0;
@@ -68,10 +69,10 @@ function launch() {
     cwd: home, env: { ...process.env, [process.platform === "win32" ? "USERPROFILE" : "HOME"]: home },
     stdio: ["pipe", "pipe", "inherit"],
   });
-  responses = new Map();
+  const mailbox = (responses = new Map());
   createInterface({ input: child.stdout }).on("line", (line) => {
     const message = JSON.parse(line);
-    if (message.type === "response") responses.set(message.id, message);
+    if (message.type === "response") mailbox.set(message.id, message);
   });
 }
 function send(type, extra = {}) {
@@ -85,9 +86,9 @@ async function acknowledged(id) {
   assert.ok(response.success, response.error);
   return response.data;
 }
-async function stop(force = false) {
-  const reporter = child;
-  child = undefined;
+async function stop(force = false, reporter = child) {
+  if (reporter === child) child = undefined;
+  if (reporter === busyChild) busyChild = undefined;
   if (reporter.exitCode !== null || reporter.signalCode !== null) return;
   const exit = new Promise((resolve) => reporter.once("exit", resolve));
   if (force) reporter.kill("SIGKILL");
@@ -108,6 +109,10 @@ try {
   assert.equal(entry.type, "create_entry");
   assert.equal((await json("/api/config/config_entries/flow", { handler: "pi_session" })).reason, "already_configured");
   await expectState("unknown");
+  await json(path, { status: "idle" });
+  await expectState("idle");
+  await json(path, { status: "offline" });
+  await expectState("offline");
   const agentDir = join(home, ".pi", "agent");
   await mkdir(agentDir, { recursive: true });
   await writeFile(join(agentDir, "pi-session.json"), JSON.stringify({ webhookUrl: base + path }));
@@ -145,8 +150,12 @@ try {
   const change = (await json("/api/states/sensor.pi_session")).last_changed;
   await acknowledged(send("new_session"));
   assert.equal((await json("/api/states/sensor.pi_session")).last_changed, change);
-  console.log("PASS: native config flow, Pi startup, retry, queued work, completion, cancellation, and session replacement");
+  await stop();
+  await expectState("offline"); // A session replacement must not leave the old reporter behind.
+  console.log("PASS: native config flow, legacy reports, retry, queued work, completion, cancellation, and session replacement");
 
+  launch();
+  await expectState("idle");
   send("prompt", { message: "Stay busy during HA restart" });
   await expectState("busy");
   await until(() => reply, "mock provider request");
@@ -161,22 +170,35 @@ try {
 
   launch();
   await expectState("idle");
-  await stop(true);
+  send("prompt", { message: "Stay busy while another Pi process opens" });
+  await expectState("busy");
+  await until(() => reply, "mock provider request");
+  busyChild = child;
+  launch();
+  await acknowledged(send("get_state"));
+  await stop();
+  assert.equal(await state(), "busy", "an idle reporter's clean exit must not hide a busy reporter");
+  launch();
+  await acknowledged(send("get_state"));
+  await stop(true, busyChild);
   await sleep(45_000);
-  assert.equal(await state(), "idle");
-  for (const body of ["{", "{}", '{"status":"unknown"}', '{"status":[]}', '{"status":"busy","extra":true}']) {
+  assert.equal(await state(), "busy", "an idle reporter's heartbeat must not hide an unexpired busy reporter");
+  for (const body of ["{", "{}", '{"status":"unknown"}', '{"status":[]}', '{"status":"busy","extra":true}', '{"status":"offline","reporter_id":null}', '{"status":"busy","reporter_id":"not-an-id"}']) {
     const response = await fetch(base + path, { method: "POST", headers: { "content-type": "application/json" }, body });
     assert.equal(response.status, 400);
-    assert.equal(await state(), "idle");
+    assert.equal(await state(), "busy");
   }
-  await expectState("offline", 50_000);
+  await expectState("idle", 50_000);
+  await stop();
+  await expectState("offline");
   launch();
   await expectState("idle");
   await stop();
   await expectState("offline");
-  console.log("PASS: forced shutdown expires after 90s despite invalid reports; later Pi process reconnects without pairing");
+  console.log("PASS: concurrent reporters aggregate independently through heartbeats, quits, crash expiry, and restart");
 } finally {
   if (child) await stop(true);
+  if (busyChild) await stop(true, busyChild);
   mock.closeAllConnections();
   mock.close();
   await rm(home, { recursive: true, force: true, maxRetries: 3 });

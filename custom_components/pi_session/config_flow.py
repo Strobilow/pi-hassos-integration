@@ -1,4 +1,4 @@
-"""Pair one Pi reporter with Home Assistant."""
+"""Pair Pi reporters with one Home Assistant sensor."""
 
 import voluptuous as vol
 from homeassistant.components import webhook

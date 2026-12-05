@@ -42,13 +42,15 @@ test("coalesces reports, keeps retries busy, and retains pairing on restart", as
   let hold = true;
   let available = true;
   let inFlight = 0;
+  const reporterIds = new Set();
   t.mock.method(globalThis, "fetch", async (url, init) => {
     assert.equal(url.href, webhookUrl);
     assert.equal(init.redirect, "error");
     assert.equal(init.method, "POST");
     assert.equal(++inFlight, 1);
-    const { status } = JSON.parse(init.body);
+    const { status, reporter_id } = JSON.parse(init.body);
     states.push(status);
+    reporterIds.add(reporter_id);
     try {
       if (hold) await new Promise((resolve) => (finish = resolve));
       return available ? ack(status) : new Response("");
@@ -96,4 +98,6 @@ test("coalesces reports, keeps retries busy, and retains pairing on restart", as
     await next.hooks.session_shutdown({ reason });
     assert.deepEqual(states.slice(start), reason === "quit" ? ["idle", "offline"] : ["idle"]);
   }
+  assert.equal(reporterIds.size, 1);
+  assert.match([...reporterIds][0], /^[0-9a-f-]{36}$/);
 });

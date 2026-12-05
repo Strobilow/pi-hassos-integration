@@ -1,13 +1,13 @@
 # Pi Session for Home Assistant
 
-A native Home Assistant integration that shows whether one [Pi coding agent](https://pi.dev/) is open and working. No MQTT, YAML, access token, or custom dashboard card is needed.
+A native Home Assistant integration that shows whether your [Pi coding agent](https://pi.dev/) sessions are open and working. No MQTT, YAML, access token, or custom dashboard card is needed.
 
 | `sensor.pi_session` | Meaning |
 | --- | --- |
 | `unknown` | Home Assistant has not received a report since setup or restart. |
-| `idle` | Pi has an open session and is ready for input. A saved transcript alone does not count. |
-| `busy` | Pi is working, retrying, processing queued work, or waiting for approval during an agent task. |
-| `offline` | Pi reported a clean exit, or Home Assistant hasn't heard from it for 90 seconds. This does not distinguish an exit from a network or power outage. |
+| `idle` | At least one Pi session is open and none are busy. Saved transcripts do not count. |
+| `busy` | At least one Pi session is working, retrying, processing queued work, or waiting for approval during an agent task. |
+| `offline` | No Pi sessions are reporting. A clean exit removes just that session immediately; a crash or network loss removes it after 90 seconds. |
 
 ## Install in Home Assistant
 
@@ -20,7 +20,7 @@ Requires Home Assistant **2026.1.3** or later and HACS. This is a custom reposit
 
 ## Install in Pi
 
-Requires Pi **1.8.0** or later. Download [`extensions/home-assistant.ts`](extensions/home-assistant.ts) from the **same tag** and save it outside any Pi extension auto-discovery directory. Create `~/.pi/agent/pi-session.json` (`%USERPROFILE%\.pi\agent\pi-session.json` on Windows):
+Requires Pi **1.8.0** or later. Download [`extensions/home-assistant.ts`](extensions/home-assistant.ts) from the **same tag** and save it in `~/.pi/agent/extensions/` (`%USERPROFILE%\.pi\agent\extensions\` on Windows). Create `~/.pi/agent/pi-session.json` (`%USERPROFILE%\.pi\agent\pi-session.json` on Windows):
 
 ```json
 {
@@ -28,11 +28,13 @@ Requires Pi **1.8.0** or later. Download [`extensions/home-assistant.ts`](extens
 }
 ```
 
-Launch **one** monitored Pi instance with `pi -e /path/to/home-assistant.ts` (add `-c` to resume the last saved session). You can save the command in a shell alias or shortcut so you always use it to start your monitored instance. Do not autoload this extension globally or reuse the same webhook in a second terminal: two reporters would overwrite each other's state.
+Restart Pi or run `/reload`. Each open Pi process uses the same pairing, and Home Assistant combines their states into one sensor. To monitor only selected sessions, keep the extension outside the global directory and launch those sessions with `pi -e /path/to/home-assistant.ts` instead.
+
+**Upgrading from v0.1.0:** Update the integration through HACS and restart Home Assistant first. Then replace the Pi extension and restart or `/reload` each Pi process. Keep your existing `pi-session.json`; no re-pairing is needed.
 
 **After shutting down your computer:** nothing reports until you open Pi again with the extension. When you do, Pi reads its saved webhook URL and reports automatically, with no new pairing. Pi's IP can change; Home Assistant still needs a stable address reachable from the Pi computer. If either side starts before the other, the next successful 30-second heartbeat reports Pi's current state. Pi doesn't replay old transitions or wait for Home Assistant to accept a report before doing work.
 
-The webhook is LAN-only and accepts only `idle`, `busy`, or `offline`. The URL itself is the secret: keep it out of Git, logs, screenshots, and public automations. Use HTTPS if your LAN isn't trusted; Pi won't follow redirects, so configure the final URL. If the URL is lost or leaked, remove the **Pi Session** entry in Home Assistant, add it again for a new URL, update the local file, and restart Pi. Only status is sent; no prompts, paths, or session names are transmitted.
+The webhook is LAN-only and accepts only `idle`, `busy`, or `offline`. The URL itself is the secret: keep it out of Git, logs, screenshots, and public automations. Use HTTPS if your LAN isn't trusted; Pi won't follow redirects, so configure the final URL. If the URL is lost or leaked, remove the **Pi Session** entry in Home Assistant, add it again for a new URL, update the local file, and restart Pi. Each report sends only a status and a random per-process ID. No prompts, paths, or session names are transmitted.
 
 ## Verification and release
 

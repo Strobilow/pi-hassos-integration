@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -7,6 +8,7 @@ type Status = "idle" | "busy" | "offline";
 const HEARTBEAT_MS = 30_000;
 const REQUEST_TIMEOUT_MS = 2_000;
 const CONFIG_PATH = join(homedir(), ".pi", "agent", "pi-session.json");
+const REPORTER_KEY = Symbol.for("pi-session.reporter-id");
 
 async function readEndpoint(): Promise<URL> {
   const { webhookUrl } = JSON.parse(await readFile(CONFIG_PATH, "utf8"));
@@ -21,6 +23,9 @@ async function readEndpoint(): Promise<URL> {
 }
 
 export default function (pi: ExtensionAPI) {
+  // Pi replaces the extension runtime on /reload, /new and /resume, not the process.
+  const runtime = process as typeof process & { [REPORTER_KEY]?: string };
+  const reporterId = (runtime[REPORTER_KEY] ??= randomUUID());
   let endpoint: URL | undefined;
   let heartbeat: ReturnType<typeof setInterval> | undefined;
   let status: Status = "idle";
@@ -34,7 +39,7 @@ export default function (pi: ExtensionAPI) {
       const response = await fetch(url, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ status }),
+        body: JSON.stringify({ status, reporter_id: reporterId }),
         redirect: "error",
         signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       });
