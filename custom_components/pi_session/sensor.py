@@ -10,7 +10,7 @@ from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_call_later
 
-from .const import REPORT_TIMEOUT, STATES
+from .const import ACTIVITIES, REPORT_TIMEOUT, STATES
 
 
 async def async_setup_entry(
@@ -28,11 +28,15 @@ class PiSessionSensor(SensorEntity):
     _attr_icon = "mdi:console"
     _attr_should_poll = False
     _attr_native_value = None
+    _unrecorded_attributes = frozenset({"sessions"})
 
     def __init__(self, entry_id: str) -> None:
         self._attr_unique_id = entry_id
         self._attr_options = list(STATES)
-        self._reporters: dict[str | None, tuple[str, Callable[[], None]]] = {}
+        self._reporters: dict[
+            str | None, tuple[dict[str, str], Callable[[], None]]
+        ] = {}
+        self._attr_extra_state_attributes = {"sessions": []}
 
     async def async_added_to_hass(self) -> None:
         self.async_on_remove(
@@ -47,14 +51,24 @@ class PiSessionSensor(SensorEntity):
         self._reporters.clear()
 
     @callback
-    def _report(self, reporter: str | None, status: str) -> None:
+    def _report(
+        self, reporter: str | None, status: str, title: str | None, activity: str
+    ) -> None:
         if previous := self._reporters.pop(reporter, None):
             previous[1]()
         if status != "offline":
             cancel = async_call_later(
                 self.hass, REPORT_TIMEOUT, partial(self._expire, reporter)
             )
-            self._reporters[reporter] = (status, cancel)
+            fallback = f"Session {reporter[:6]}" if reporter else "Session"
+            self._reporters[reporter] = (
+                {
+                    "title": title or fallback,
+                    "status": status,
+                    "activity": ACTIVITIES[activity],
+                },
+                cancel,
+            )
         self._update_state()
 
     @callback
@@ -64,10 +78,19 @@ class PiSessionSensor(SensorEntity):
 
     @callback
     def _update_state(self) -> None:
-        if any(status == "busy" for status, _ in self._reporters.values()):
+        sessions = [
+            self._reporters[reporter][0]
+            for reporter in sorted(self._reporters, key=lambda reporter: reporter or "")
+        ]
+        if any(session["status"] == "busy" for session in sessions):
             state = "busy"
         else:
-            state = "idle" if self._reporters else "offline"
-        if self._attr_native_value != state:
+            state = "idle" if sessions else "offline"
+        attributes = {"sessions": sessions}
+        if (
+            self._attr_native_value != state
+            or self._attr_extra_state_attributes != attributes
+        ):
             self._attr_native_value = state
+            self._attr_extra_state_attributes = attributes
             self.async_write_ha_state()

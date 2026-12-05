@@ -3,7 +3,7 @@ import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate } from "node:timers/promises";
-import { test } from "node:test";
+import { after, test } from "node:test";
 
 const home = await mkdtemp(join(tmpdir(), "pi-session-"));
 const homeKey = process.platform === "win32" ? "USERPROFILE" : "HOME";
@@ -17,25 +17,29 @@ await mkdir(config, { recursive: true });
 const webhookUrl = `http://homeassistant.local:8123/api/webhook/${"a".repeat(64)}`;
 await writeFile(join(config, "pi-session.json"), JSON.stringify({ webhookUrl }));
 
-function load() {
+after(() => rm(home, { recursive: true, force: true }));
+
+function load({ id = "test", entries = [], streamSimple } = {}) {
   const hooks = {};
   const warnings = [];
-  extension({ on: (name, fn) => (hooks[name] = fn) });
-  return {
-    hooks,
-    warnings,
-    start: () => hooks.session_start({}, {
-      isIdle: () => true,
-      hasUI: true,
-      ui: { notify: (message) => warnings.push(message) },
-    }),
+  const ctx = {
+    isIdle: () => true,
+    hasUI: true,
+    ui: { notify: (message) => warnings.push(message) },
+    sessionManager: { getSessionId: () => id, getEntries: () => entries },
+    model: {},
+    modelRegistry: { streamSimple },
   };
+  extension({
+    on: (name, fn) => (hooks[name] = fn),
+    appendEntry: (customType, data) => entries.push({ type: "custom", customType, data }),
+  });
+  return { hooks, warnings, ctx, start: () => hooks.session_start({}, ctx) };
 }
 
 const ack = (status) => Response.json({ status });
 
 test("coalesces reports, keeps retries busy, and retains pairing on restart", async (t) => {
-  t.after(() => rm(home, { recursive: true, force: true }));
   t.mock.timers.enable({ apis: ["setInterval"] });
   const states = [];
   let finish;
@@ -100,4 +104,64 @@ test("coalesces reports, keeps retries busy, and retains pairing on restart", as
   }
   assert.equal(reporterIds.size, 1);
   assert.match([...reporterIds][0], /^[0-9a-f-]{36}$/);
+});
+
+test("names with the selected model once, restores a title, and discards late results", async (t) => {
+  await writeFile(join(config, "pi-session.json"), JSON.stringify({ webhookUrl, generateTitles: true }));
+  const reports = [];
+  const entries = [];
+  const prompt = { messageType: "user", prompt: "Check the permissions" };
+  let requests = 0;
+  let done;
+  let signal;
+  t.mock.method(globalThis, "fetch", async (_url, init) => {
+    const report = JSON.parse(init.body);
+    reports.push(report);
+    return ack(report.status);
+  });
+  const streamSimple = (model, context, options) => {
+    assert.equal(model, first.ctx.model);
+    assert.equal(context.messages[0].content, prompt.prompt);
+    requests++;
+    signal = options.signal;
+    return { result: () => new Promise((resolve) => (done = resolve)) };
+  };
+  const first = load({ id: "old", entries, streamSimple });
+  await first.start();
+  first.hooks.before_agent_start(prompt, first.ctx);
+  first.hooks.before_agent_start(prompt, first.ctx);
+  await setImmediate();
+  assert.equal(reports.at(-1).activity, "thinking");
+  first.hooks.tool_execution_start({ toolCallId: "tool", toolName: "bash" });
+  await setImmediate();
+  assert.equal(reports.at(-1).activity, "command");
+  first.hooks.ui_prompt_start();
+  await setImmediate();
+  assert.equal(reports.at(-1).activity, "approval");
+  done({ content: [{ type: "text", text: "Review access permissions" }] });
+  await setImmediate();
+  assert.equal(reports.at(-1).title, "Review access permissions");
+  assert.equal(requests, 1);
+  await first.hooks.session_shutdown({ reason: "resume" });
+
+  const resumed = load({ id: "old", entries, streamSimple });
+  await resumed.start();
+  assert.equal(reports.at(-1).title, "Review access permissions");
+  resumed.hooks.before_agent_start(prompt, resumed.ctx);
+  assert.equal(requests, 1);
+  await resumed.hooks.session_shutdown({ reason: "new" });
+
+  const next = load({ id: "new", entries, streamSimple: (_model, _context, options) => {
+    signal = options.signal;
+    return { result: () => new Promise((resolve) => (done = resolve)) };
+  } });
+  await next.start();
+  assert.equal(reports.at(-1).title, undefined);
+  next.hooks.before_agent_start(prompt, next.ctx);
+  await next.hooks.session_shutdown({ reason: "new" });
+  assert.ok(signal.aborted);
+  const count = reports.length;
+  done({ content: [{ type: "text", text: "This should be ignored" }] });
+  await setImmediate();
+  assert.equal(reports.length, count);
 });

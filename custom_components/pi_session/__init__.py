@@ -10,7 +10,7 @@ from homeassistant.const import CONF_WEBHOOK_ID, Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 
-from .const import DOMAIN, STATES
+from .const import ACTIVITIES, DOMAIN, STATES
 
 PLATFORMS = [Platform.SENSOR]
 _REPORTER_ID = re.compile(
@@ -29,9 +29,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             data = await request.json()
         except (ValueError, LookupError, RecursionError):
             return web.Response(status=HTTPStatus.BAD_REQUEST)
-        if not isinstance(data, dict) or data.keys() not in (
-            {"status"},
-            {"status", "reporter_id"},
+        if (
+            not isinstance(data, dict)
+            or "status" not in data
+            or data.keys() - {"status", "reporter_id", "title", "activity"}
+            or ("reporter_id" not in data and data.keys() != {"status"})
         ):
             return web.Response(status=HTTPStatus.BAD_REQUEST)
         status = data["status"]
@@ -43,8 +45,24 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         ):
             return web.Response(status=HTTPStatus.BAD_REQUEST)
 
+        title = data.get("title")
+        if "title" in data and (
+            not isinstance(title, str)
+            or not 1 <= len(title) <= 80
+            or not title.isprintable()
+            or not title.strip()
+        ):
+            return web.Response(status=HTTPStatus.BAD_REQUEST)
+        activity = data.get("activity", "idle" if status == "idle" else "thinking")
+        if (
+            not isinstance(activity, str)
+            or activity not in ACTIVITIES
+            or (status != "offline" and (status == "idle") != (activity == "idle"))
+        ):
+            return web.Response(status=HTTPStatus.BAD_REQUEST)
+
         # A status-only v0.1.0 reporter occupies one legacy slot during upgrades.
-        async_dispatcher_send(hass, entry.entry_id, reporter, status)
+        async_dispatcher_send(hass, entry.entry_id, reporter, status, title, activity)
         # Home Assistant also returns HTTP 200 for unregistered webhook IDs.
         return web.json_response({"status": status})
 

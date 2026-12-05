@@ -34,7 +34,25 @@ Restart Pi or run `/reload`. Each open Pi process uses the same pairing, and Hom
 
 **After shutting down your computer:** nothing reports until you open Pi again with the extension. When you do, Pi reads its saved webhook URL and reports automatically, with no new pairing. Pi's IP can change; Home Assistant still needs a stable address reachable from the Pi computer. If either side starts before the other, the next successful 30-second heartbeat reports Pi's current state. Pi doesn't replay old transitions or wait for Home Assistant to accept a report before doing work.
 
-The webhook is LAN-only and accepts only `idle`, `busy`, or `offline`. The URL itself is the secret: keep it out of Git, logs, screenshots, and public automations. Use HTTPS if your LAN isn't trusted; Pi won't follow redirects, so configure the final URL. If the URL is lost or leaked, remove the **Pi Session** entry in Home Assistant, add it again for a new URL, update the local file, and restart Pi. Each report sends only a status and a random per-process ID. No prompts, paths, or session names are transmitted.
+The webhook is LAN-only and accepts the status values `idle`, `busy`, and `offline`. The URL itself is the secret: keep it out of Git, logs, screenshots, and public automations. Use HTTPS if your LAN isn't trusted; Pi won't follow redirects, so configure the final URL. If the URL is lost or leaked, remove the **Pi Session** entry in Home Assistant, add it again for a new URL, update the local file, and restart Pi. Each report sends a status, a random per-process ID, a generic activity label, and an optional generated title. Prompts, paths, commands, and tool arguments are not sent to Home Assistant.
+
+## Show live sessions on your dashboard
+
+`sensor.pi_session` still shows the overall status. Its `sessions` attribute lists each active session with a title, status, and activity. To show the list, add a built-in **Markdown** card and paste this into its content:
+
+```jinja
+{% for session in state_attr('sensor.pi_session', 'sessions') or [] %}
+- **{{ session.title | e }}** — {{ session.activity }}
+{% else %}
+No sessions reporting.
+{% endfor %}
+```
+
+### Automatic titles (optional)
+
+By default, the list uses anonymous labels such as `Session 5a8d24`. Add `"generateTitles": true` to `pi-session.json` and reload Pi to opt in. Pi sends a short excerpt of the first prompt to the selected model in one separate, token-limited request. The request is not added to the conversation and can incur model usage. A short title can still reveal what you are working on. Pi saves the result with the session for `/resume`; if naming fails, Pi keeps the anonymous label and does not retry.
+
+Opening a new logical session in the same process replaces its live row. Closed sessions disappear immediately; sessions that stop reporting disappear after 90 seconds. Home Assistant does not record the live list in Recorder history, though the overall state still follows your usual Recorder settings. Upgrade Home Assistant and the Pi extension together; keep your existing pairing.
 
 ## Verification and release
 

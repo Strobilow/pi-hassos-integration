@@ -20,9 +20,11 @@ let failOnce = false;
 let attempts = 0;
 const home = await mkdtemp(join(tmpdir(), "pi-session-e2e-"));
 const mock = createServer(async (req, res) => {
-  for await (const _chunk of req) { /* discard mock prompt */ }
-  ++attempts;
-  if (failOnce) {
+  let body = "";
+  for await (const chunk of req) body += chunk;
+  const naming = body.includes("Give this task a generic");
+  if (!naming) ++attempts;
+  if (failOnce && !naming) {
     failOnce = false;
     res.writeHead(429, { "content-type": "application/json" });
     res.end(JSON.stringify({ error: { message: "Rate limit reached", type: "rate_limit_error" } }));
@@ -30,11 +32,12 @@ const mock = createServer(async (req, res) => {
   }
   res.writeHead(200, { "content-type": "text/event-stream" });
   res.flushHeaders();
-  reply = () => {
-    const chunk = { id: "mock", object: "chat.completion.chunk", model: "mock", choices: [{ index: 0, delta: { content: "Done" }, finish_reason: "stop" }] };
+  const complete = (content) => {
+    const chunk = { id: "mock", object: "chat.completion.chunk", model: "mock", choices: [{ index: 0, delta: { content }, finish_reason: "stop" }] };
     res.end(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`);
-    reply = undefined;
   };
+  if (naming) complete("Review project changes");
+  else reply = () => { complete("Done"); reply = undefined; };
 });
 await new Promise((resolve) => mock.listen(0, "127.0.0.1", resolve));
 
@@ -59,7 +62,9 @@ async function until(check, label, timeout = 8_000) {
   } while (Date.now() < deadline);
   throw new Error(`Timed out: ${label}`, { cause: error });
 }
-const state = async () => (await json("/api/states/sensor.pi_session")).state;
+const entity = () => json("/api/states/sensor.pi_session");
+const state = async () => (await entity()).state;
+const sessions = async () => (await entity()).attributes.sessions;
 const expectState = (expected, timeout) => until(async () => await state() === expected, expected, timeout);
 let responses;
 function launch() {
@@ -115,7 +120,7 @@ try {
   await expectState("offline");
   const agentDir = join(home, ".pi", "agent");
   await mkdir(agentDir, { recursive: true });
-  await writeFile(join(agentDir, "pi-session.json"), JSON.stringify({ webhookUrl: base + path }));
+  await writeFile(join(agentDir, "pi-session.json"), JSON.stringify({ webhookUrl: base + path, generateTitles: true }));
   await writeFile(join(home, "mock.ts"), `export default (pi) => pi.registerProvider("test", {
     baseUrl: "http://127.0.0.1:${mock.address().port}/v1", api: "openai-completions", apiKey: "dummy",
     models: [{ id: "mock", name: "Mock", reasoning: false, input: ["text"],
@@ -128,7 +133,8 @@ try {
   send("prompt", { message: "Reply briefly" });
   await expectState("busy");
   await until(() => reply && attempts >= 2, "provider retry", 25_000);
-  assert.equal(await state(), "busy");
+  await until(async () => (await sessions())[0]?.title === "Review project changes", "automatic title");
+  assert.deepEqual(await sessions(), [{ title: "Review project changes", status: "busy", activity: "Thinking" }]);
   reply();
   await expectState("idle");
   send("prompt", { message: "Start a run with queued work" });
@@ -149,7 +155,8 @@ try {
   reply = undefined;
   const change = (await json("/api/states/sensor.pi_session")).last_changed;
   await acknowledged(send("new_session"));
-  assert.equal((await json("/api/states/sensor.pi_session")).last_changed, change);
+  await until(async () => (await sessions())[0]?.title.startsWith("Session "), "new session clears the title");
+  assert.equal((await entity()).last_changed, change);
   await stop();
   await expectState("offline"); // A session replacement must not leave the old reporter behind.
   console.log("PASS: native config flow, legacy reports, retry, queued work, completion, cancellation, and session replacement");
@@ -183,14 +190,24 @@ try {
   await stop(true, busyChild);
   await sleep(45_000);
   assert.equal(await state(), "busy", "an idle reporter's heartbeat must not hide an unexpired busy reporter");
+  assert.deepEqual((await sessions()).map(({ status }) => status).sort(), ["busy", "idle"]);
   for (const body of ["{", "{}", '{"status":"unknown"}', '{"status":[]}', '{"status":"busy","extra":true}', '{"status":"offline","reporter_id":null}', '{"status":"busy","reporter_id":"not-an-id"}']) {
     const response = await fetch(base + path, { method: "POST", headers: { "content-type": "application/json" }, body });
     assert.equal(response.status, 400);
     assert.equal(await state(), "busy");
   }
   await expectState("idle", 50_000);
+  assert.equal((await sessions()).length, 1);
   await stop();
   await expectState("offline");
+  assert.deepEqual(await sessions(), []);
+  const historyStart = new Date(Date.now() - 10 * 60_000).toISOString();
+  await until(async () => {
+    const history = (await json(`/api/history/period/${historyStart}?filter_entity_id=sensor.pi_session`)).flat();
+    if (!history.some((entry) => entry.state === "busy")) return false;
+    assert.ok(history.every((entry) => !entry.attributes?.sessions), "live sessions must not enter history");
+    return true;
+  }, "aggregate Recorder history without live session attributes");
   launch();
   await expectState("idle");
   await stop();
