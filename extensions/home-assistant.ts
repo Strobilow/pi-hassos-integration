@@ -1,17 +1,19 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 type Status = "idle" | "busy" | "offline";
-type Activity = "idle" | "thinking" | "approval" | "command" | "editing" | "reading" | "tool";
+type Activity = "idle" | "thinking" | "approval" | "command" | "editing" | "reading" | "tool" | "subagent_wait";
 type Report = { status: Status; activity?: Activity; title?: string };
 const TITLE_ENTRY = "pi-home-assistant-title";
 const HEARTBEAT_MS = 30_000;
 const REQUEST_TIMEOUT_MS = 2_000;
 const CONFIG_PATH = join(homedir(), ".pi", "agent", "pi-session.json");
 const REPORTER_KEY = Symbol.for("pi-session.reporter-id");
+const PRIMARY_REPORTER_KEY = Symbol.for("pi-session.primary-reporter-active");
+const CHILD_PROMPT_RUNTIME = "<inline:pi-subagents:prompt-runtime>";
 
 function parseWebhook(webhookUrl: unknown): URL {
   if (typeof webhookUrl !== "string") throw new Error("Missing webhookUrl");
@@ -43,14 +45,18 @@ async function saveConfig(url: URL, generateTitles: boolean) {
 }
 
 export default function (pi: ExtensionAPI) {
-  // Pi replaces the extension runtime on /reload, /new and /resume, not the process.
-  const runtime = process as typeof process & { [REPORTER_KEY]?: string };
-  const reporterId = (runtime[REPORTER_KEY] ??= randomUUID());
+  const runtime = process as typeof process & { [REPORTER_KEY]?: string; [PRIMARY_REPORTER_KEY]?: true };
+  let primaryReporter = false;
+  let reporterId: string;
   let endpoint: URL | undefined;
   let heartbeat: ReturnType<typeof setInterval> | undefined;
-  let status: Status = "idle";
+  let agentBusy = false;
   let activity: Activity = "idle";
   let waiting = false;
+  let subagentsActive = false;
+  let refreshTimer: ReturnType<typeof setTimeout> | undefined;
+  let cancelStatusRequest: (() => void) | undefined;
+  let refreshQueued = false;
   const tools = new Map<string, Activity>();
   let title: string | undefined;
   let titleAttempted = false;
@@ -86,7 +92,7 @@ export default function (pi: ExtensionAPI) {
   function publish() {
     const url = endpoint;
     if (!url) return;
-    pending = { status, activity, title };
+    pending = { status: activity === "idle" ? "idle" : "busy", activity, title };
     sending ??= (async () => {
       while (pending !== undefined) {
         const next = pending;
@@ -98,26 +104,78 @@ export default function (pi: ExtensionAPI) {
   }
 
   function updateActivity() {
-    const next = status === "idle" ? "idle"
-      : waiting ? "approval" : tools.values().next().value ?? "thinking";
+    const next = agentBusy
+      ? waiting ? "approval" : tools.values().next().value ?? "thinking"
+      : subagentsActive ? "subagent_wait" : "idle";
     if (activity === next) return;
     activity = next;
     publish();
   }
 
+  function refreshSubagents() {
+    if (refreshTimer) return;
+    if (cancelStatusRequest) {
+      refreshQueued = true;
+      return;
+    }
+    refreshTimer = setTimeout(() => {
+      refreshTimer = undefined;
+      const requestId = randomUUID();
+      function finish() {
+        cancelStatusRequest?.();
+        if (refreshQueued) {
+          refreshQueued = false;
+          refreshSubagents();
+        }
+      }
+      const unsubscribe = pi.events.on(`subagents:rpc:v1:reply:${requestId}`, (payload) => {
+        const reply = payload as { success?: boolean; data?: { fleet?: { totalActive?: number } } };
+        const total = reply?.data?.fleet?.totalActive;
+        if (reply?.success && typeof total === "number") {
+          subagentsActive = total > 0;
+          updateActivity();
+        }
+        finish();
+      });
+      const timeout = setTimeout(finish, REQUEST_TIMEOUT_MS).unref();
+      cancelStatusRequest = () => {
+        clearTimeout(timeout);
+        unsubscribe();
+        cancelStatusRequest = undefined;
+      };
+      pi.events.emit("subagents:rpc:v1:request", { version: 1, requestId, method: "status" });
+    }, 250).unref();
+  }
+
+  const subagentListeners = [
+    "subagents:rpc:v1:ready", "subagent:jobs-changed", "subagent:async-started", "subagent:async-complete",
+  ].map((event) => pi.events.on(event, refreshSubagents));
+
   async function nameSession(prompt: string, ctx: ExtensionContext) {
-    if (!generateTitles || titleAttempted || !ctx.model || !prompt.trim()) return;
+    if (!generateTitles || titleAttempted || !prompt.trim()) return;
+    const model = ctx.model;
+    if (!model) return;
     titleAttempted = true;
     const sessionId = ctx.sessionManager.getSessionId();
-    const signal = AbortSignal.any([titleLifetime.signal, AbortSignal.timeout(10_000)]);
+    const subqSavant = model.api === "openai-completions" && model.id === "subq-savant-1.4"
+      && /^https:\/\/api\.subq\.ai\/v1\/?$/.test(model.baseUrl);
+    const signal = AbortSignal.any([titleLifetime.signal, AbortSignal.timeout(subqSavant ? 30_000 : 10_000)]);
     try {
-      pi.appendEntry(TITLE_ENTRY, { sessionId });
-      const answer = await ctx.modelRegistry.streamSimple(ctx.model, {
+      const answer = await ctx.modelRegistry.streamSimple(model, {
         systemPrompt: "Give this task a generic 3–6 word title for a home dashboard. Omit names, paths, commands, secrets, and identifiers. Output only the title.",
         messages: [{ role: "user", content: prompt.slice(0, 1600), timestamp: Date.now() }],
-      }, { maxTokens: 48, signal }).result();
+      }, subqSavant ? {
+        maxTokens: Math.min(model.maxTokens, 16_384),
+        reasoning: "low",
+        // Savant counts mandatory reasoning in max_tokens, not Pi's default max_completion_tokens.
+        onPayload(payload) {
+          const { max_completion_tokens, ...request } = payload as Record<string, unknown>;
+          return { ...request, max_tokens: max_completion_tokens ?? request.max_tokens };
+        },
+        signal,
+      } : { maxTokens: 48, signal }).result();
       if (signal.aborted || answer.stopReason === "error" || answer.stopReason === "aborted") return;
-      const candidate = answer.content.find((part) => part.type === "text")?.text ?? "";
+      const candidate = answer.content.filter((part) => part.type === "text").map((part) => part.text).join("");
       const clean = [...candidate.replace(/[^\p{L}\p{M}\p{N}' -]+/gu, " ")]
         .slice(0, 80).join("").replace(/ +/g, " ").trim();
       if (!clean) return;
@@ -125,7 +183,7 @@ export default function (pi: ExtensionAPI) {
       title = clean;
       publish();
     } catch {
-      // Naming is optional. Keep the fallback; never retry or block the task.
+      // Naming is optional. Keep the fallback; don't retry in this runtime.
     }
   }
 
@@ -169,45 +227,58 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("session_start", async (_event, ctx) => {
+    let config;
     try {
-      const config = await readConfig();
-      endpoint = config.url;
-      generateTitles = config.generateTitles;
+      config = await readConfig();
     } catch {
       if (ctx.hasUI) ctx.ui.notify("Pi Session: run /pi-session-setup to pair with Home Assistant.", "info");
       return;
     }
+    // The parent also declares contact_supervisor; only the inline child runtime is a marker.
+    const isChild = process.env.PI_SUBAGENT_CHILD === "1"
+      || pi.getAllTools().some((tool) => tool.sourceInfo.path === CHILD_PROMPT_RUNTIME);
+    // Keep the process row across normal replacements, but never share it with a concurrent runtime.
+    primaryReporter = !isChild && !runtime[PRIMARY_REPORTER_KEY];
+    if (primaryReporter) runtime[PRIMARY_REPORTER_KEY] = true;
+    reporterId = primaryReporter ? (runtime[REPORTER_KEY] ??= randomUUID()) : randomUUID();
+    endpoint = config.url;
+    generateTitles = config.generateTitles && !isChild;
     warn = ctx.hasUI
       ? () => ctx.ui.notify("Pi Session: Home Assistant did not acknowledge the report", "warning")
       : undefined;
-    if (generateTitles) {
-      const sessionId = ctx.sessionManager.getSessionId();
+    const sessionId = ctx.sessionManager.getSessionId();
+    if (isChild) {
+      const suffix = createHash("sha256").update(sessionId).digest().readUInt32BE() % 100_000_000;
+      title = `Subagent ${suffix}`;
+    } else if (generateTitles) {
       const saved = ctx.sessionManager.getEntries().findLast((entry) =>
-        entry.type === "custom" && entry.customType === TITLE_ENTRY && entry.data?.sessionId === sessionId);
+        entry.type === "custom" && entry.customType === TITLE_ENTRY && entry.data?.sessionId === sessionId
+          && typeof entry.data.title === "string" && entry.data.title.trim());
       if (saved?.type === "custom") {
         titleAttempted = true;
-        title = saved.data?.title;
+        title = saved.data.title;
       }
     }
-    status = ctx.isIdle() ? "idle" : "busy";
-    activity = status === "idle" ? "idle" : "thinking";
+    agentBusy = !ctx.isIdle();
+    activity = agentBusy ? "thinking" : subagentsActive ? "subagent_wait" : "idle";
     publish();
     heartbeat = setInterval(publish, HEARTBEAT_MS);
     heartbeat.unref();
   });
   pi.on("before_agent_start", (event, ctx) => {
-    status = "busy";
+    agentBusy = true;
     updateActivity();
     if (event?.messageType === "user") void nameSession(event.prompt, ctx);
   });
   pi.on("agent_settled", () => {
-    status = "idle";
+    agentBusy = false;
     tools.clear();
     waiting = false;
     updateActivity();
   });
-  pi.on("tool_execution_start", ({ toolCallId, toolName }) => {
-    tools.set(toolCallId, toolName === "bash" ? "command"
+  pi.on("tool_execution_start", ({ toolCallId, toolName, args }) => {
+    tools.set(toolCallId, toolName === "bg_wait" || (toolName === "subagent" && args?.async === false && !args?.action)
+      ? "subagent_wait" : toolName === "bash" ? "command"
       : toolName === "edit" || toolName === "write" ? "editing"
       : toolName === "read" ? "reading" : "tool");
     updateActivity();
@@ -220,12 +291,19 @@ export default function (pi: ExtensionAPI) {
   pi.on("ui_prompt_end", () => { waiting = false; updateActivity(); });
   pi.on("session_shutdown", async (event) => {
     titleLifetime.abort();
+    for (const unsubscribe of subagentListeners) unsubscribe();
+    clearTimeout(refreshTimer);
+    cancelStatusRequest?.();
     clearInterval(heartbeat);
     const url = endpoint;
     endpoint = undefined;
     pending = undefined;
     // Let the last in-flight request finish before the next runtime reports.
     await sending;
-    if (url && event.reason === "quit") await send(url, { status: "offline" });
+    if (url && (event.reason === "quit" || !primaryReporter)) await send(url, { status: "offline" });
+    if (primaryReporter) {
+      delete runtime[PRIMARY_REPORTER_KEY];
+      primaryReporter = false;
+    }
   });
 }

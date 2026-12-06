@@ -122,6 +122,11 @@ try {
   await expectState("unknown");
   await json(path, { status: "idle" });
   await expectState("idle");
+  const reporter_id = randomUUID();
+  await json(path, { reporter_id, status: "busy", activity: "subagent_wait" });
+  await expectState("busy");
+  assert.ok((await sessions()).some(({ activity }) => activity === "Waiting for the subagent to finish"));
+  await json(path, { reporter_id, status: "offline" });
   await json(path, { status: "offline" });
   await expectState("offline");
   const configPath = join(home, ".pi", "agent", "pi-session.json");
